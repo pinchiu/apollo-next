@@ -13,7 +13,6 @@
 #include <string>
 
 // lib includes
-#include <boost/locale.hpp>
 #include <inputtino/input.hpp>
 #include <libevdev/libevdev.h>
 
@@ -175,15 +174,62 @@ namespace platf::keyboard {
     }
   }
 
+  /**
+   * @brief Decode a UTF-8 byte sequence into UTF-32 Unicode code points without Boost.Locale.
+   *
+   * @param utf8 Pointer to UTF-8 encoded input bytes.
+   * @param size Byte length of the input sequence.
+   * @return Decoded UTF-32 code point string.
+   */
+  std::u32string decode_utf8_to_utf32(const char *utf8, const int size) {
+    std::u32string out;
+    const auto *bytes = reinterpret_cast<const unsigned char *>(utf8);
+    int i = 0;
+    while (i < size) {
+      const unsigned char c = bytes[i];
+      if ((c & 0x80u) == 0) {
+        out.push_back(static_cast<char32_t>(c));
+        ++i;
+      } else if ((c & 0xE0u) == 0xC0u && i + 1 < size && (bytes[i + 1] & 0xC0u) == 0x80u) {
+        const char32_t cp = (static_cast<char32_t>(c & 0x1Fu) << 6) | static_cast<char32_t>(bytes[i + 1] & 0x3Fu);
+        if (cp >= 0x80u) {
+          out.push_back(cp);
+        }
+        i += 2;
+      } else if ((c & 0xF0u) == 0xE0u && i + 2 < size && (bytes[i + 1] & 0xC0u) == 0x80u && (bytes[i + 2] & 0xC0u) == 0x80u) {
+        const char32_t cp = (static_cast<char32_t>(c & 0x0Fu) << 12) |
+                            (static_cast<char32_t>(bytes[i + 1] & 0x3Fu) << 6) |
+                            static_cast<char32_t>(bytes[i + 2] & 0x3Fu);
+        if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+          out.push_back(cp);
+        }
+        i += 3;
+      } else if ((c & 0xF8u) == 0xF0u && i + 3 < size && (bytes[i + 1] & 0xC0u) == 0x80u && (bytes[i + 2] & 0xC0u) == 0x80u && (bytes[i + 3] & 0xC0u) == 0x80u) {
+        const char32_t cp = (static_cast<char32_t>(c & 0x07u) << 18) |
+                            (static_cast<char32_t>(bytes[i + 1] & 0x3Fu) << 12) |
+                            (static_cast<char32_t>(bytes[i + 2] & 0x3Fu) << 6) |
+                            static_cast<char32_t>(bytes[i + 3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+          out.push_back(cp);
+        }
+        i += 4;
+      } else {
+        ++i;
+      }
+    }
+    return out;
+  }
+
   void unicode(input_raw_t *raw, const char *utf8, int size) {
     if (!raw->keyboard || !utf8 || size <= 0) {
       return;
     }
 
-    /* Reading input text as UTF-8 */
-    auto utf8_str = boost::locale::conv::to_utf<wchar_t>(utf8, utf8 + size, "UTF-8");
-    /* Converting to UTF-32 */
-    auto utf32_str = boost::locale::conv::utf_to_utf<char32_t>(utf8_str);
+    /* Decode UTF-8 directly to UTF-32 code points */
+    auto utf32_str = decode_utf8_to_utf32(utf8, size);
+    if (utf32_str.empty()) {
+      return;
+    }
     /* To HEX string */
     auto hex_unicode = to_hex(utf32_str);
     BOOST_LOG(debug) << "Unicode, typing U+"sv << hex_unicode;
