@@ -1,0 +1,491 @@
+/**
+ * @file src/crypto.h
+ * @brief Declarations for cryptography functions.
+ */
+#pragma once
+
+// standard includes
+#include <array>
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <string>
+
+// lib includes
+#include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
+
+// local includes
+#include "utility.h"
+
+namespace crypto {
+  /**
+   * @brief PEM-encoded certificate and private key pair.
+   */
+  struct creds_t {
+    std::string x509;  ///< PEM-encoded X.509 certificate.
+    std::string pkey;  ///< Private key PEM string or path.
+  };
+
+  /**
+   * @brief Destroy an OpenSSL message digest context.
+   *
+   * @param ctx Message digest context.
+   */
+  void md_ctx_destroy(EVP_MD_CTX *ctx);
+
+  /**
+   * @brief Fixed-size SHA-256 digest byte array.
+   */
+  using sha256_t = std::array<std::uint8_t, SHA256_DIGEST_LENGTH>;
+
+  /**
+   * @brief Byte buffer containing AES key material.
+   */
+  using aes_t = std::vector<std::uint8_t>;
+  /**
+   * @brief Owning pointer for an OpenSSL X.509 certificate.
+   */
+  using x509_t = util::safe_ptr<X509, &X509_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL certificate store.
+   */
+  using x509_store_t = util::safe_ptr<X509_STORE, &X509_STORE_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL certificate verification context.
+   */
+  using x509_store_ctx_t = util::safe_ptr<X509_STORE_CTX, &X509_STORE_CTX_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL cipher context.
+   */
+  using cipher_ctx_t = util::safe_ptr<EVP_CIPHER_CTX, &EVP_CIPHER_CTX_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL message digest context.
+   */
+  using md_ctx_t = util::safe_ptr<EVP_MD_CTX, &md_ctx_destroy>;
+  /**
+   * @brief Owning pointer for an OpenSSL BIO chain.
+   */
+  using bio_t = util::safe_ptr<BIO, &BIO_free_all>;
+  /**
+   * @brief Owning pointer for an OpenSSL public or private key.
+   */
+  using pkey_t = util::safe_ptr<EVP_PKEY, &EVP_PKEY_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL key-generation context.
+   */
+  using pkey_ctx_t = util::safe_ptr<EVP_PKEY_CTX, &EVP_PKEY_CTX_free>;
+  /**
+   * @brief Owning pointer for an OpenSSL BIGNUM.
+   */
+  using bignum_t = util::safe_ptr<BIGNUM, &BN_free>;
+
+  /**
+   * @brief Granular permissions granted to a paired client.
+   *
+   * The bit layout matches Apollo's permission model so persisted client entries remain compatible.
+   */
+  enum class PERM : std::uint32_t {
+    _reserved = 1,  ///< Reserved flag for future use.
+
+    _input = _reserved << 8,  ///< Base bit for the input permission group.
+    input_controller = _input << 0,  ///< Allow controller input.
+    input_touch = _input << 1,  ///< Allow touch input.
+    input_pen = _input << 2,  ///< Allow pen input.
+    input_mouse = _input << 3,  ///< Allow mouse input.
+    input_kbd = _input << 4,  ///< Allow keyboard input.
+    _all_inputs = input_controller | input_touch | input_pen | input_mouse | input_kbd,  ///< All input permissions.
+
+    _operation = _input << 8,  ///< Base bit for the operation permission group.
+    clipboard_set = _operation << 0,  ///< Allow setting the host clipboard from the client.
+    clipboard_read = _operation << 1,  ///< Allow reading the host clipboard from the client.
+    file_upload = _operation << 2,  ///< Allow uploading files to the host.
+    file_dwnload = _operation << 3,  ///< Allow downloading files from the host.
+    server_cmd = _operation << 4,  ///< Allow executing server commands.
+    _all_operations = clipboard_set | clipboard_read | file_upload | file_dwnload | server_cmd,  ///< All operation permissions.
+    _all_opeiations = _all_operations,  ///< Apollo-compatible alias for `_all_operations`.
+
+    _action = _operation << 8,  ///< Base bit for the action permission group.
+    list = _action << 0,  ///< Allow listing applications.
+    view = _action << 1,  ///< Allow viewing streams.
+    launch = _action << 2,  ///< Allow launching applications.
+    _allow_view = view | launch,  ///< Permissions required to keep a client connected.
+    _all_actions = list | view | launch,  ///< All action permissions.
+
+    _default = view | list,  ///< Default permissions for newly paired clients.
+    _no = 0,  ///< No permissions are granted.
+    _all = _all_inputs | _all_operations | _all_actions,  ///< All currently defined permissions.
+  };
+
+  /**
+   * @brief Combine permission masks with bitwise AND.
+   *
+   * @param x First permission mask.
+   * @param y Second permission mask.
+   * @return Permission mask containing the bits present in both operands.
+   */
+  inline constexpr PERM operator&(PERM x, PERM y) {
+    return static_cast<PERM>(static_cast<std::uint32_t>(x) & static_cast<std::uint32_t>(y));
+  }
+
+  /**
+   * @brief Combine permission masks with bitwise OR.
+   *
+   * @param x First permission mask.
+   * @param y Second permission mask.
+   * @return Permission mask containing the bits present in either operand.
+   */
+  inline constexpr PERM operator|(PERM x, PERM y) {
+    return static_cast<PERM>(static_cast<std::uint32_t>(x) | static_cast<std::uint32_t>(y));
+  }
+
+  /**
+   * @brief Invert a permission mask.
+   *
+   * @param x Permission mask to invert.
+   * @return Permission mask with every bit of the underlying integer inverted.
+   */
+  inline constexpr PERM operator~(PERM x) {
+    return static_cast<PERM>(~static_cast<std::uint32_t>(x));
+  }
+
+  /**
+   * @brief Test whether a permission mask grants no permissions.
+   *
+   * @param x Permission mask to test.
+   * @return True when no bits are set in the mask.
+   */
+  inline constexpr bool operator!(PERM x) {
+    return static_cast<std::uint32_t>(x) == 0;
+  }
+
+  /**
+   * @brief Command executed before or after a client stream.
+   */
+  struct command_entry_t {
+    std::string cmd;  ///< Command line to execute.
+    bool elevated = false;  ///< Whether the command requires elevation.
+
+    /**
+     * @brief Serialize a command entry to JSON.
+     *
+     * @param entry Command entry to serialize.
+     * @return JSON object containing `cmd` and `elevated` fields.
+     */
+    static nlohmann::json serialize(const command_entry_t &entry);
+  };
+
+  /**
+   * @brief Paired client certificate and its Apollo capabilities.
+   */
+  struct named_cert_t {
+    std::string name;  ///< Display name of the paired client.
+    std::string uuid;  ///< Unique identifier of the paired client.
+    std::string cert;  ///< PEM-encoded client certificate.
+    bool enabled = true;  ///< Whether the paired client is enabled.
+    std::string display_mode;  ///< Display mode assigned to the client.
+    std::list<command_entry_t> do_cmds;  ///< Commands to run when starting a client session.
+    std::list<command_entry_t> undo_cmds;  ///< Commands to run when ending a client session.
+    PERM perm = PERM::_all;  ///< Permissions granted to the client.
+    bool enable_legacy_ordering = false;  ///< Whether to use legacy application ordering.
+    bool allow_client_commands = true;  ///< Whether the client may run commands.
+    bool always_use_virtual_display = false;  ///< Whether the client always uses a virtual display.
+  };
+
+  /**
+   * @brief Shared pointer to a paired client certificate entry.
+   */
+  using p_named_cert_t = std::shared_ptr<named_cert_t>;
+
+  /**
+   * @brief Hashes the given plaintext using SHA-256.
+   * @param plaintext
+   * @return The SHA-256 hash of the plaintext.
+   */
+  sha256_t hash(const std::string_view &plaintext);
+
+  /**
+   * @brief Derive the AES key used by the pairing protocol.
+   *
+   * @param salt Random salt used when deriving the pairing secret.
+   * @param pin PIN supplied by the client during pairing.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  aes_t gen_aes_key(const std::array<uint8_t, 16> &salt, const std::string_view &pin);
+  /**
+   * @brief Parse PEM text into an X.509 certificate object.
+   *
+   * @param x Certificate object or PEM text, depending on the overload.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  x509_t x509(const std::string_view &x);
+  /**
+   * @brief Parse PEM text into an OpenSSL private key object.
+   *
+   * @param k PEM text containing a private key.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  pkey_t pkey(const std::string_view &k);
+  /**
+   * @brief Serialize an OpenSSL object to PEM text.
+   *
+   * @param x509 X.509 certificate object or PEM data.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  std::string pem(x509_t &x509);
+  /**
+   * @brief Serialize an OpenSSL object to PEM text.
+   *
+   * @param pkey Private key PEM data or private key file path.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  std::string pem(pkey_t &pkey);
+
+  /**
+   * @brief Sign data with SHA-256.
+   *
+   * @param pkey Private key PEM data or private key file path.
+   * @param data Payload or state data to serialize, deserialize, or forward.
+   * @return Number of bytes written, signature bytes, or an error status depending on the overload.
+   */
+  std::vector<uint8_t> sign256(const pkey_t &pkey, const std::string_view &data);
+  /**
+   * @brief Verify a SHA-256 signature with the certificate public key.
+   *
+   * @param x509 X.509 certificate object or PEM data.
+   * @param data Payload or state data to serialize, deserialize, or forward.
+   * @param signature Signature bytes to verify or encode.
+   * @return True when the signature is valid for the supplied data.
+   */
+  bool verify256(const x509_t &x509, const std::string_view &data, const std::string_view &signature);
+
+  /**
+   * @brief Generate a self-signed certificate and private key for Sunshine pairing.
+   *
+   * @param cn Common name to place in the generated certificate.
+   * @param key_bits Size in bits of the generated RSA key.
+   * @return Parsed or generated OpenSSL object or PEM data.
+   */
+  creds_t gen_creds(const std::string_view &cn, std::uint32_t key_bits);
+
+  /**
+   * @brief Return the certificate signature bytes using the available OpenSSL length API.
+   *
+   * @param x Certificate containing the signature.
+   * @return A view of the binary signature owned by the certificate.
+   */
+  std::string_view signature(const x509_t &x);
+
+  /**
+   * @brief Generate cryptographically secure random bytes.
+   *
+   * @param bytes Number of random bytes to generate.
+   * @return Random bytes or text generated by OpenSSL.
+   */
+  std::string rand(std::size_t bytes);
+  /**
+   * @brief Generate random text from the supplied alphabet.
+   *
+   * @param bytes Number of random bytes to generate.
+   * @param alphabet Allowed characters used for random string generation.
+   * @return Random bytes or text generated by OpenSSL.
+   */
+  std::string rand_alphabet(std::size_t bytes, const std::string_view &alphabet = std::string_view {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!%&()=-"});
+
+  /**
+   * @brief Owns trusted certificates and a verification context initialized for each chain.
+   */
+  class cert_chain_t {
+  public:
+    KITTY_DECL_CONSTR(cert_chain_t)
+
+    /**
+     * @brief Add a certificate to the verification chain.
+     *
+     * @param cert Certificate data or object used by the operation.
+     */
+    void add(x509_t &&cert);
+
+    /**
+     * @brief Remove all certificates from the verification chain.
+     */
+    void clear();
+
+    /**
+     * @brief Verify that a certificate exactly matches one stored trust anchor.
+     *
+     * @param cert Client certificate to verify.
+     * @return `nullptr` when the exact certificate is trusted, otherwise an OpenSSL error string.
+     */
+    const char *verify(x509_t::element_type *cert);
+
+  private:
+    std::vector<std::pair<x509_t, x509_store_t>> _certs;
+    x509_store_ctx_t _cert_ctx {X509_STORE_CTX_new()};  ///< Verification context created for each certificate chain.
+  };
+
+  namespace cipher {
+    constexpr std::size_t tag_size = 16;  ///< Tag size.
+
+    /**
+     * @brief Round a byte count up to the next PKCS#7 padding boundary.
+     *
+     * @param size Number of bytes or elements requested.
+     * @return `size` rounded up to the next PKCS#7 block boundary.
+     */
+    constexpr std::size_t round_to_pkcs7_padded(std::size_t size) {
+      return ((size + 15) / 16) * 16;
+    }
+
+    /**
+     * @brief AES-GCM encrypt/decrypt context pair used for GameStream messages.
+     */
+    class cipher_t {
+    public:
+      cipher_ctx_t decrypt_ctx;  ///< Decrypt ctx.
+      cipher_ctx_t encrypt_ctx;  ///< Encrypt ctx.
+
+      aes_t key;  ///< AES key used by the cipher context.
+
+      bool padding;  ///< Enables block padding for the cipher.
+    };
+
+    /**
+     * @brief AES-ECB cipher helper used by pairing and stream encryption code.
+     */
+    class ecb_t: public cipher_t {
+    public:
+      ecb_t() = default;
+      /**
+       * @brief Construct an AES-ECB cipher helper with key material.
+       */
+      ecb_t(ecb_t &&) noexcept = default;
+      /**
+       * @brief Assign state from another instance while preserving ownership semantics.
+       *
+       * @return Reference or value produced by the operator.
+       */
+      ecb_t &operator=(ecb_t &&) noexcept = default;
+
+      /**
+       * @brief Explicitly construct an AES-ECB cipher helper with key material.
+       *
+       * @param key_material AES key material used to initialize the cipher.
+       * @param use_padding Whether the cipher should use block padding.
+       */
+      explicit ecb_t(const aes_t &key_material, bool use_padding = true);
+
+      /**
+       * @brief Encrypt plaintext into the supplied ciphertext buffer.
+       *
+       * @param plaintext Plaintext bytes to encrypt.
+       * @param cipher Ciphertext bytes to decrypt or output buffer for encryption.
+       * @return Number of bytes written, signature bytes, or an error status depending on the overload.
+       */
+      int encrypt(const std::string_view &plaintext, std::vector<std::uint8_t> &cipher);
+      /**
+       * @brief Decrypt ciphertext into the supplied plaintext buffer.
+       *
+       * @param cipher Ciphertext bytes to decrypt or output buffer for encryption.
+       * @param plaintext Plaintext bytes to encrypt.
+       * @return Number of bytes written, signature bytes, or an error status depending on the overload.
+       */
+      int decrypt(const std::string_view &cipher, std::vector<std::uint8_t> &plaintext);
+    };
+
+    /**
+     * @brief AES-GCM cipher helper that encrypts and authenticates payloads.
+     */
+    class gcm_t: public cipher_t {
+    public:
+      gcm_t() = default;
+      /**
+       * @brief Construct an AES-GCM cipher helper with key material and IV state.
+       */
+      gcm_t(gcm_t &&) noexcept = default;
+      /**
+       * @brief Assign state from another instance while preserving ownership semantics.
+       *
+       * @return Reference or value produced by the operator.
+       */
+      gcm_t &operator=(gcm_t &&) noexcept = default;
+
+      /**
+       * @brief Explicitly construct an AES-GCM cipher helper with key material and IV state.
+       *
+       * @param key_material AES key material used to initialize the cipher.
+       * @param use_padding Whether the cipher should use block padding.
+       */
+      explicit gcm_t(const crypto::aes_t &key_material, bool use_padding = true);
+
+      /**
+       * @brief Encrypts the plaintext using AES GCM mode.
+       * @param plaintext The plaintext data to be encrypted.
+       * @param tag The buffer where the GCM tag will be written.
+       * @param ciphertext The buffer where the resulting ciphertext will be written.
+       * @param iv The initialization vector to be used for the encryption.
+       * @return The total length of the ciphertext and GCM tag. Returns -1 in case of an error.
+       */
+      int encrypt(const std::string_view &plaintext, std::uint8_t *tag, std::uint8_t *ciphertext, aes_t *iv);
+
+      /**
+       * @brief Encrypts the plaintext using AES GCM mode.
+       * length of cipher must be at least: round_to_pkcs7_padded(plaintext.size()) + crypto::cipher::tag_size
+       * @param plaintext The plaintext data to be encrypted.
+       * @param tagged_cipher The buffer where the resulting ciphertext and GCM tag will be written.
+       * @param iv The initialization vector to be used for the encryption.
+       * @return The total length of the ciphertext and GCM tag written into tagged_cipher. Returns -1 in case of an error.
+       */
+      int encrypt(const std::string_view &plaintext, std::uint8_t *tagged_cipher, aes_t *iv);
+
+      /**
+       * @brief Decrypt ciphertext into the supplied plaintext buffer.
+       *
+       * @param cipher Ciphertext bytes to decrypt or output buffer for encryption.
+       * @param plaintext Plaintext bytes to encrypt.
+       * @param iv Initialization vector for the cipher operation.
+       * @return Number of bytes written, signature bytes, or an error status depending on the overload.
+       */
+      int decrypt(const std::string_view &cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv);
+    };
+
+    /**
+     * @brief AES-CBC cipher helper used for block-mode encryption and decryption.
+     */
+    class cbc_t: public cipher_t {
+    public:
+      cbc_t() = default;
+      /**
+       * @brief Construct an AES-CBC cipher helper with key material and IV state.
+       */
+      cbc_t(cbc_t &&) noexcept = default;
+      /**
+       * @brief Assign state from another instance while preserving ownership semantics.
+       *
+       * @return Reference or value produced by the operator.
+       */
+      cbc_t &operator=(cbc_t &&) noexcept = default;
+
+      /**
+       * @brief Explicitly construct an AES-CBC cipher helper with key material and IV state.
+       *
+       * @param key_material AES key material used to initialize the cipher.
+       * @param use_padding Whether the cipher should use block padding.
+       */
+      explicit cbc_t(const crypto::aes_t &key_material, bool use_padding = true);
+
+      /**
+       * @brief Encrypts the plaintext using AES CBC mode.
+       * length of cipher must be at least: round_to_pkcs7_padded(plaintext.size())
+       * @param plaintext The plaintext data to be encrypted.
+       * @param cipher The buffer where the resulting ciphertext will be written.
+       * @param iv The initialization vector to be used for the encryption.
+       * @return The total length of the ciphertext written into cipher. Returns -1 in case of an error.
+       */
+      int encrypt(const std::string_view &plaintext, std::uint8_t *cipher, aes_t *iv);
+    };
+  }  // namespace cipher
+}  // namespace crypto

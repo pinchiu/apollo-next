@@ -1,0 +1,351 @@
+---
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+      - feat/apollo-next
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (optional; defaults to the selected ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  web-test:
+    name: Web UI Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies, test, and build
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+
+  build-linux:
+    name: Linux Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y software-properties-common
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            dpkg-dev \
+            g++-14 \
+            gcc-14 \
+            git \
+            glslang-tools \
+            imagemagick \
+            libavahi-client-dev \
+            libcap-dev \
+            libcurl4-openssl-dev \
+            libdrm-dev \
+            libegl-dev \
+            libevdev-dev \
+            libgbm-dev \
+            libgl-dev \
+            libglib2.0-dev \
+            libminiupnpc-dev \
+            libnuma-dev \
+            libopus-dev \
+            libpipewire-0.3-dev \
+            libpulse-dev \
+            libssl-dev \
+            libsystemd-dev \
+            libudev-dev \
+            libva-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xinput-dev \
+            libxcb1-dev \
+            libxfixes-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            ninja-build \
+            pkg-config \
+            python3-jinja2 \
+            qt6-base-dev \
+            qt6-svg-dev \
+            systemd-dev \
+            wayland-protocols \
+            xvfb
+
+      - name: Determine build version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          echo "BRANCH=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" >> "$GITHUB_ENV"
+          echo "COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            echo "BUILD_VERSION=${INPUT_TAG}" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "BUILD_VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_WERROR=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DSUNSHINE_ASSETS_DIR=share/sunshine \
+            -DSUNSHINE_ENABLE_CUDA=OFF \
+            -DSUNSHINE_ENABLE_DRM=ON \
+            -DSUNSHINE_ENABLE_KWIN=ON \
+            -DSUNSHINE_ENABLE_PORTAL=ON \
+            -DSUNSHINE_ENABLE_WAYLAND=ON \
+            -DSUNSHINE_ENABLE_X11=ON \
+            -DSUNSHINE_EXECUTABLE_PATH=/usr/bin/sunshine \
+            -DSUNSHINE_PUBLISHER_NAME="LizardByte" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support"
+
+      - name: Build
+        run: ninja -C build
+
+      - name: Run unit tests
+        working-directory: build/tests
+        run: |
+          mkdir -p /tmp/xdg-runtime
+          chmod 700 /tmp/xdg-runtime
+          XDG_RUNTIME_DIR=/tmp/xdg-runtime \
+          LIBGL_ALWAYS_SOFTWARE=1 \
+          xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX +render -noreset" \
+            ./test_sunshine --gtest_color=yes --gtest_output=xml:test_results.xml \
+              --gtest_filter=-SystemTrayVisualTest.*
+
+      - name: Package DEB and portable tarball
+        working-directory: build
+        run: |
+          set -euo pipefail
+          cpack -G DEB
+          cpack -G TGZ
+          mkdir -p ../artifacts
+          deb="$(find cpack_artifacts -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          tarball="$(find cpack_artifacts -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          test -n "${deb}"
+          test -n "${tarball}"
+          cp "${deb}" ../artifacts/ApolloNext-Linux-x86_64.deb
+          cp "${tarball}" ../artifacts/ApolloNext-Linux-x86_64.tar.gz
+          ls -lh ../artifacts
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApolloNext-Linux-x86_64
+          path: artifacts/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows Build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Resolve native Node.js path
+        id: node
+        shell: pwsh
+        run: |
+          $nodeDir = Split-Path -Parent (Get-Command node).Source
+          "dir=$nodeDir" >> $env:GITHUB_OUTPUT
+
+      - name: Install npm dependencies
+        shell: pwsh
+        run: npm ci --ignore-scripts
+
+      - name: Setup dotnet
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.x'
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ucrt64
+          release: false
+          update: true
+          install: >-
+            wget
+
+      - name: Install Windows dependencies
+        shell: msys2 {0}
+        run: |
+          pacman -Syu --noconfirm \
+            git \
+            mingw-w64-ucrt-x86_64-boost \
+            mingw-w64-ucrt-x86_64-cmake \
+            mingw-w64-ucrt-x86_64-cppwinrt \
+            mingw-w64-ucrt-x86_64-curl-winssl \
+            mingw-w64-ucrt-x86_64-doxygen \
+            mingw-w64-ucrt-x86_64-gcc \
+            mingw-w64-ucrt-x86_64-graphviz \
+            mingw-w64-ucrt-x86_64-miniupnpc \
+            mingw-w64-ucrt-x86_64-nlohmann-json \
+            mingw-w64-ucrt-x86_64-onevpl \
+            mingw-w64-ucrt-x86_64-openssl \
+            mingw-w64-ucrt-x86_64-opus \
+            mingw-w64-ucrt-x86_64-toolchain \
+            mingw-w64-ucrt-x86_64-qt6-static \
+            mingw-w64-ucrt-x86_64-MinHook \
+            mingw-w64-ucrt-x86_64-nsis
+
+      - name: Determine build version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          echo "BRANCH=${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" >> "$GITHUB_ENV"
+          echo "COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
+          if [[ -n "${INPUT_TAG}" ]]; then
+            echo "BUILD_VERSION=${INPUT_TAG}" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "BUILD_VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure CMake
+        shell: msys2 {0}
+        env:
+          NODEJS_PATH: ${{ steps.node.outputs.dir }}
+        run: |
+          set -euo pipefail
+          NODE_DIR="$(cygpath -u "${NODEJS_PATH}")"
+          export PATH="${NODE_DIR}:${PATH}"
+          cmake -S . -B build -G Ninja \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_WERROR=ON \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            "-DSUNSHINE_DEFAULT_UPDATE_COMMAND=scripts/sunshine-update.ps1 {tag}" \
+            -DSUNSHINE_DEFAULT_UPDATE_SOURCE=github \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://app.lizardbyte.dev/support" \
+            -DSUNSHINE_PUBLISHER_NAME="LizardByte" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://app.lizardbyte.dev"
+
+      - name: Build Windows
+        shell: msys2 {0}
+        env:
+          NODEJS_PATH: ${{ steps.node.outputs.dir }}
+        run: |
+          set -euo pipefail
+          NODE_DIR="$(cygpath -u "${NODEJS_PATH}")"
+          export PATH="${NODE_DIR}:${PATH}"
+          ninja -C build
+
+      - name: Run Windows tests
+        shell: msys2 {0}
+        working-directory: build/tests
+        run: |
+          ./test_sunshine.exe --gtest_color=yes --gtest_output=xml:test_results.xml \
+            --gtest_filter=-SystemTrayVisualTest.*
+
+      - name: Package NSIS installer and portable ZIP
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cd build
+          cpack -G NSIS
+          cpack -G ZIP
+          mkdir -p ../artifacts
+          installer="$(find cpack_artifacts -maxdepth 1 -type f -name '*.exe' -print -quit)"
+          portable="$(find cpack_artifacts -maxdepth 1 -type f -name '*.zip' -print -quit)"
+          test -n "${installer}"
+          test -n "${portable}"
+          cp "${installer}" ../artifacts/ApolloNext-Windows-x86_64-installer.exe
+          cp "${portable}" ../artifacts/ApolloNext-Windows-x86_64.zip
+          ls -lh ../artifacts
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApolloNext-Windows-x86_64
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - web-test
+      - build-linux
+      - build-windows
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Apollo Next ${{ inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+...
