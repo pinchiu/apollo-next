@@ -14,9 +14,11 @@
   #define FILE_DEVICE_UNKNOWN 0x00000022
 #endif
 
-#include <ddk/d4drvif.h>
+// clang-format off
 #include <ddk/d4iface.h>
+#include <ddk/d4drvif.h>
 #include <sudovda/sudovda.h>
+// clang-format on
 
 /**
  * @brief SudoVDA virtual display driver client interface.

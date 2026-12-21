@@ -1,29 +1,31 @@
+// clang-format off
+#include <windows.h>
+#include <setupapi.h>
+#include <initguid.h>
+#include <combaseapi.h>
+#include <wrl/client.h>
+#include <dxgi.h>
+#include <dxgi1_6.h>
+#include <highlevelmonitorconfigurationapi.h>
+#include <physicalmonitorenumerationapi.h>
 #include "virtual_display.h"
+// clang-format on
 
 #include <algorithm>
 #include <chrono>
 #include <climits>
-#include <combaseapi.h>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <dxgi.h>
-#include <dxgi1_6.h>
 #include <functional>
-#include <highlevelmonitorconfigurationapi.h>
-#include <initguid.h>
 #include <iostream>
 #include <mutex>
-#include <physicalmonitorenumerationapi.h>
-#include <setupapi.h>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
-#include <windows.h>
-#include <wrl/client.h>
 
 using namespace SUDOVDA;
 
