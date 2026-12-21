@@ -30,6 +30,8 @@ namespace {
     bool double_refreshrate = config::video.double_refreshrate;  ///< Saved double_refreshrate value.
     bool isolated_vdd = config::video.isolated_virtual_display_option;  ///< Saved isolated VDD flag.
     std::string fallback_mode = config::video.fallback_mode;  ///< Saved fallback_mode value.
+    std::string file_apps = config::stream.file_apps;  ///< Saved apps.json path.
+    std::filesystem::path temp_apps_file;  ///< Temporary apps.json created for test isolation.
 
     ~apollo_config_guard_t() {
       config::sunshine.enable_pairing = enable_pairing;
@@ -37,12 +39,20 @@ namespace {
       config::video.double_refreshrate = double_refreshrate;
       config::video.isolated_virtual_display_option = isolated_vdd;
       config::video.fallback_mode = fallback_mode;
+      config::stream.file_apps = file_apps;
+      if (!temp_apps_file.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(temp_apps_file, ec);
+      }
     }
   };
 }  // namespace
 
 TEST(ApolloConfigAndSessionSpecTest, ApolloConfigOptionsParseAndRespectSpecDefaults) {
-  const apollo_config_guard_t guard {};
+  apollo_config_guard_t guard {};
+  guard.temp_apps_file = std::filesystem::temp_directory_path() / "apollo_spec_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(guard.temp_apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = guard.temp_apps_file.string();
 
   config::apply_config_for_test("");
 
