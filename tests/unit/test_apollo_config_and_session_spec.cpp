@@ -12,7 +12,6 @@
 #include <cctype>
 #include <filesystem>
 #include <string>
-#include <unordered_map>
 
 // local includes
 #include <src/config.h>
@@ -45,8 +44,7 @@ namespace {
 TEST(ApolloConfigAndSessionSpecTest, ApolloConfigOptionsParseAndRespectSpecDefaults) {
   const apollo_config_guard_t guard {};
 
-  std::unordered_map<std::string, std::string> defaults_vars;
-  config::apply_config(std::move(defaults_vars));
+  config::apply_config_for_test("");
 
   EXPECT_TRUE(config::sunshine.enable_pairing);
   EXPECT_FALSE(config::video.headless_mode);
@@ -54,14 +52,13 @@ TEST(ApolloConfigAndSessionSpecTest, ApolloConfigOptionsParseAndRespectSpecDefau
   EXPECT_FALSE(config::video.isolated_virtual_display_option);
   EXPECT_EQ(config::video.fallback_mode, "1920x1080x60");
 
-  auto custom_vars = config::parse_config(
+  config::apply_config_for_test(
     "enable_pairing = disabled\n"
     "headless_mode = enabled\n"
     "double_refreshrate = enabled\n"
     "isolated_virtual_display_option = enabled\n"
     "fallback_mode = 2560x1440x120\n"
   );
-  config::apply_config(std::move(custom_vars));
 
   EXPECT_FALSE(config::sunshine.enable_pairing);
   EXPECT_TRUE(config::video.headless_mode);
