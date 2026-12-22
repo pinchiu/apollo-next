@@ -11,9 +11,12 @@
 #include <cstdint>
 #include <list>
 #include <string>
+#include <string_view>
+#include <vector>
 
 // local includes
 #include "crypto.h"
+#include "session_telemetry.h"
 #include "thread_safe.h"
 
 namespace rtsp_stream {
@@ -155,6 +158,21 @@ namespace rtsp_stream {
    * @param uuid Persistent paired-client UUID whose active sessions should be stopped.
    */
   void terminate_sessions_by_uuid(const std::string &uuid);
+
+  /**
+   * @brief Return live telemetry snapshots for all active RTSP streaming sessions.
+   *
+   * @return Vector of live session snapshots.
+   */
+  std::vector<session_telemetry::live_session_info_t> list_active_sessions();
+
+  /**
+   * @brief Terminate a specific active streaming session by its live session UUID.
+   *
+   * @param session_uuid Unique live session UUID returned by list_active_sessions().
+   * @return True if a matching active session was found and terminated.
+   */
+  bool terminate_session_by_id(std::string_view session_uuid);
 
   /**
    * @brief Runs the RTSP server loop.

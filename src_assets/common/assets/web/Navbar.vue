@@ -30,6 +30,12 @@
               </RouterLink>
             </li>
             <li class="nav-item">
+              <RouterLink class="nav-link" to="/sessions">
+                <Activity :size="18" class="icon"></Activity>
+                {{ $t('navbar.sessions') }}
+              </RouterLink>
+            </li>
+            <li class="nav-item">
               <RouterLink class="nav-link" to="/config">
                 <Settings :size="18" class="icon"></Settings>
                 {{ $t('navbar.configuration') }}
@@ -76,7 +82,7 @@
 </template>
 
 <script>
-import { CircleUserRound, Home, Info, Layers, Lock, LogOut, Settings, Shield } from '@lucide/vue'
+import { Activity, CircleUserRound, Home, Info, Layers, Lock, LogOut, Settings, Shield } from '@lucide/vue'
 import ThemeToggle from './ThemeToggle.vue'
 import Notification from './Notification.vue'
 
@@ -87,6 +93,7 @@ export default {
     Home,
     Lock,
     Layers,
+    Activity,
     Settings,
     Shield,
     Info,

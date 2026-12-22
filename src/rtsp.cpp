@@ -658,6 +658,43 @@ namespace rtsp_stream {
     }
 
     /**
+     * @brief Snapshot telemetry for every currently active streaming session.
+     *
+     * @return Vector of live session info snapshots.
+     */
+    std::vector<session_telemetry::live_session_info_t> list_sessions() {
+      std::vector<session_telemetry::live_session_info_t> result;
+      auto lg = _session_slots.lock();
+      result.reserve(_session_slots->size());
+      for (const auto &slot_ptr : *_session_slots) {
+        if (slot_ptr) {
+          result.push_back(stream::session::snapshot(*slot_ptr));
+        }
+      }
+      return result;
+    }
+
+    /**
+     * @brief Terminate a specific active session matching its live session UUID.
+     *
+     * @param session_uuid Unique live session UUID.
+     * @return True when a matching session was stopped and removed.
+     */
+    bool clear_by_session_uuid(std::string_view session_uuid) {
+      auto lg = _session_slots.lock();
+      for (auto i = _session_slots->begin(); i != _session_slots->end(); ++i) {
+        auto &slot = *(*i);
+        if (stream::session::uuid(slot) == session_uuid) {
+          stream::session::stop(slot);
+          stream::session::join(slot);
+          _session_slots->erase(i);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
      * @brief Removes the provided session from the set of sessions.
      * @param session The session to remove.
      */
@@ -743,6 +780,18 @@ namespace rtsp_stream {
     input::terminate_gamepads(cert);
   }
 
+  std::vector<session_telemetry::live_session_info_t> list_active_sessions() {
+    server.clear(false);
+    return server.list_sessions();
+  }
+
+  bool terminate_session_by_id(std::string_view session_uuid) {
+    if (session_uuid.empty()) {
+      return false;
+    }
+    return server.clear_by_session_uuid(session_uuid);
+  }
+
   /**
    * @brief Terminate active sessions associated with a paired client UUID.
    *
@@ -761,6 +810,18 @@ namespace rtsp_stream {
 
     server.clear_by_cert(cert);
     input::terminate_gamepads(cert);
+  }
+
+  std::vector<session_telemetry::live_session_info_t> list_active_sessions() {
+    server.clear(false);
+    return server.list_sessions();
+  }
+
+  bool terminate_session_by_id(std::string_view session_uuid) {
+    if (session_uuid.empty()) {
+      return false;
+    }
+    return server.clear_by_session_uuid(session_uuid);
   }
 
   /**

@@ -13,6 +13,7 @@
 // local includes
 #include "audio.h"
 #include "crypto.h"
+#include "session_telemetry.h"
 #include "video.h"
 
 namespace stream {
@@ -94,5 +95,19 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
+    /**
+     * @brief Return the unique session UUID assigned to this streaming session.
+     *
+     * @param session Active streaming session.
+     * @return Session UUID string.
+     */
+    const std::string &uuid(const session_t &session);
+    /**
+     * @brief Capture a live telemetry snapshot of an active streaming session.
+     *
+     * @param session Active streaming session.
+     * @return Live session snapshot including counters and codec metadata.
+     */
+    session_telemetry::live_session_info_t snapshot(const session_t &session);
   }  // namespace session
 }  // namespace stream

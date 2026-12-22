@@ -52,6 +52,7 @@
 #include "platform/permissions.h"
 #include "process.h"
 #include "rtsp.h"
+#include "session_telemetry.h"
 #include "sunshine/update_defaults.h"
 #include "utility.h"
 #include "uuid.h"
@@ -2377,6 +2378,177 @@ namespace confighttp {
     }
   }
 
+  /**
+   * @brief Get current active streaming session summary status.
+   */
+  void getSessionStatus(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    const int active_sessions = rtsp_stream::session_count();
+    const bool app_running = proc::proc.running() > 0;
+    const std::string app_name = app_running ? proc::proc.get_last_run_app_name() : "";
+
+    nlohmann::json output_tree {
+      {"status", true},
+      {"activeSessions", active_sessions},
+      {"appRunning", app_running},
+      {"appName", app_name},
+      {"paused", app_running && active_sessions == 0},
+    };
+    send_response(response, output_tree);
+  }
+
+  /**
+   * @brief List currently active Moonlight/RTSP streaming sessions with live telemetry.
+   */
+  void getRtspSessions(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json sessions = nlohmann::json::array();
+    for (const auto &info : rtsp_stream::list_active_sessions()) {
+      sessions.push_back(session_telemetry::to_json(info));
+    }
+
+    nlohmann::json output_tree {
+      {"status", true},
+      {"sessions", std::move(sessions)},
+    };
+    send_response(response, output_tree);
+  }
+
+  /**
+   * @brief Disconnect a live streaming session by session_uuid or paired client uuid.
+   */
+  void disconnectClient(const resp_https_t &response, const req_https_t &request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::stringstream ss;
+    ss << request->content.rdbuf();
+    try {
+      const auto input_tree = nlohmann::json::parse(ss);
+      const std::string session_uuid = input_tree.value("session_uuid", "");
+      const std::string client_uuid = input_tree.value("uuid", "");
+      bool disconnected = false;
+      if (!session_uuid.empty()) {
+        disconnected = rtsp_stream::terminate_session_by_id(session_uuid);
+      }
+      if (!disconnected && !client_uuid.empty()) {
+        rtsp_stream::terminate_sessions_by_uuid(client_uuid);
+        disconnected = true;
+      }
+      if (session_uuid.empty() && client_uuid.empty()) {
+        bad_request(response, "Missing session_uuid or uuid");
+        return;
+      }
+
+      send_response(response, nlohmann::json {{"status", disconnected}});
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "DisconnectClient: "sv << e.what();
+      bad_request(response, e.what());
+    }
+  }
+
+  /**
+   * @brief List persisted completed streaming session history entries.
+   */
+  void getSessionHistory(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    const auto &store = session_telemetry::global_history();
+    const auto entries = store.list(session_telemetry::MAX_HISTORY_ENTRIES, 0);
+    nlohmann::json sessions = nlohmann::json::array();
+    for (const auto &entry : entries) {
+      sessions.push_back(session_telemetry::to_json(entry));
+    }
+
+    nlohmann::json output_tree {
+      {"status", true},
+      {"total", store.size()},
+      {"sessions", std::move(sessions)},
+    };
+    send_response(response, output_tree);
+  }
+
+  /**
+   * @brief Delete a single session history entry by UUID.
+   */
+  void deleteSessionHistory(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    if (request->path_match.size() < 2) {
+      bad_request(response, "Missing session UUID");
+      return;
+    }
+    const std::string uuid = request->path_match[1].str();
+    const bool removed = session_telemetry::global_history().remove(uuid);
+    send_response(response, nlohmann::json {{"status", removed}});
+  }
+
+  /**
+   * @brief Clear all persisted session history entries.
+   */
+  void clearSessionHistory(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    const std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    session_telemetry::global_history().clear();
+    send_response(response, nlohmann::json {{"status", true}});
+  }
+
+  /**
+   * @brief Sample current host CPU, memory, and GPU telemetry.
+   */
+  void getHostStats(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    send_response(response, session_telemetry::to_json(session_telemetry::sample_host_stats()));
+  }
+
   void register_web_ui_routes(https_server_t &server) {
     // Helper to create SPA entry handlers without repeating the signature
     auto page_handler = [](bool require_auth = true, bool redirect_if_username = false) {
@@ -2407,9 +2579,16 @@ namespace confighttp {
     server.resource[web_ui_route("^/api/apps/([0-9]+)$")]["DELETE"] = deleteApp;
     server.resource[web_ui_route("^/api/apps/close$")]["POST"] = closeApp;
     server.resource[web_ui_route("^/api/clients/list$")]["GET"] = getClients;
+    server.resource[web_ui_route("^/api/clients/disconnect$")]["POST"] = disconnectClient;
     server.resource[web_ui_route("^/api/clients/unpair$")]["POST"] = unpair;
     server.resource[web_ui_route("^/api/clients/unpair-all$")]["POST"] = unpairAll;
     server.resource[web_ui_route("^/api/clients/update$")]["POST"] = updateClient;
+    server.resource[web_ui_route("^/api/session/status$")]["GET"] = getSessionStatus;
+    server.resource[web_ui_route("^/api/rtsp/sessions$")]["GET"] = getRtspSessions;
+    server.resource[web_ui_route("^/api/history/sessions$")]["GET"] = getSessionHistory;
+    server.resource[web_ui_route("^/api/history/sessions/clear$")]["POST"] = clearSessionHistory;
+    server.resource[web_ui_route("^/api/history/sessions/([A-Fa-f0-9-]+)$")]["DELETE"] = deleteSessionHistory;
+    server.resource[web_ui_route("^/api/host/stats$")]["GET"] = getHostStats;
     server.resource[web_ui_route("^/api/config$")]["GET"] = getConfig;
     server.resource[web_ui_route("^/api/config$")]["POST"] = saveConfig;
     server.resource[web_ui_route("^/api/configLocale$")]["GET"] = getLocale;

@@ -33,11 +33,13 @@
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
+#include "session_telemetry.h"
 #include "stream.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "utility.h"
+#include "uuid.h"
 
 namespace proc {
   /**
@@ -582,6 +584,15 @@ namespace stream {
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
+    std::string session_uuid;  ///< Unique UUID identifying this live stream session.
+    std::string client_uuid;  ///< Persistent client UUID from launch_session.
+    std::string device_name;  ///< Friendly client device name.
+    std::string app_name;  ///< Name of the application being streamed.
+    std::string client_ip;  ///< Remote peer IP address.
+    bool virtual_display = false;  ///< Whether this session uses a virtual display.
+    std::int64_t start_time_unix = 0;  ///< Session start Unix timestamp (seconds).
+    session_telemetry::session_metrics_t metrics;  ///< Lock-free live streaming counters.
+    std::atomic<bool> history_recorded {false};  ///< Ensures session history is recorded at most once.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
     crypto::PERM perm = crypto::PERM::_all;  ///< Permissions granted to the client owning this stream.
@@ -1245,6 +1256,7 @@ namespace stream {
       std::chrono::milliseconds t {stats[1]};
 
       auto lastGoodFrame = stats[3];
+      session->metrics.record_client_loss(count);
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1258,6 +1270,7 @@ namespace stream {
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
+      session->metrics.record_idr_request();
       session->video.idr_events->raise(true);
     });
 
@@ -1271,6 +1284,7 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
+      session->metrics.record_invalidate_ref();
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
     });
 
@@ -2001,6 +2015,13 @@ namespace stream {
           lowseq += shards.size();
         });
 
+        const auto packets_emitted = static_cast<std::uint64_t>(std::max(0, lowseq - session->video.lowseq));
+        session->metrics.record_video_frame(
+          static_cast<std::uint64_t>(packet->data_size()),
+          packets_emitted,
+          static_cast<std::uint64_t>(packet->frame_index()),
+          frame_header.frame_processing_latency
+        );
         session->video.lowseq = lowseq;
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
@@ -2393,6 +2414,61 @@ namespace stream {
       return session.client_cert;
     }
 
+    const std::string &uuid(const session_t &session) {
+      return session.session_uuid;
+    }
+
+    session_telemetry::live_session_info_t snapshot(const session_t &session) {
+      session_telemetry::live_session_info_t info;
+      info.uuid = session.session_uuid;
+      info.client_uuid = session.client_uuid;
+      info.device_name = session.device_name;
+      info.app_name = session.app_name;
+      info.client_ip = session.client_ip;
+      info.video_format = session.config.monitor.videoFormat;
+      info.codec = session_telemetry::codec_name_from_video_format(session.config.monitor.videoFormat);
+      switch (session.state.load(std::memory_order_relaxed)) {
+        case state_e::STARTING:
+          info.state = "STARTING";
+          break;
+        case state_e::RUNNING:
+          info.state = "RUNNING";
+          break;
+        case state_e::STOPPING:
+          info.state = "STOPPING";
+          break;
+        case state_e::STOPPED:
+        default:
+          info.state = "STOPPED";
+          break;
+      }
+      info.width = session.config.monitor.width;
+      info.height = session.config.monitor.height;
+      info.fps = session.config.monitor.framerate;
+      info.encoder_bitrate_kbps = session.config.monitor.bitrate;
+      info.audio_channels = session.config.audio.channels;
+      info.hdr = session.config.monitor.dynamicRange > 0;
+      info.yuv444 = session.config.monitor.chromaSamplingType > 0;
+      info.virtual_display = session.virtual_display;
+      info.frames_sent = session.metrics.frames_sent.load(std::memory_order_relaxed);
+      info.packets_sent = session.metrics.packets_sent.load(std::memory_order_relaxed);
+      info.bytes_sent = session.metrics.bytes_sent.load(std::memory_order_relaxed);
+      info.idr_requests = session.metrics.idr_requests.load(std::memory_order_relaxed);
+      info.invalidate_ref_count = session.metrics.invalidate_ref_count.load(std::memory_order_relaxed);
+      info.client_reported_losses = session.metrics.client_reported_losses.load(std::memory_order_relaxed);
+      info.last_frame_index = session.metrics.last_frame_index.load(std::memory_order_relaxed);
+      info.encode_latency_ms = session.metrics.latest_encode_latency_ms();
+      info.avg_encode_latency_ms = session.metrics.avg_encode_latency_ms();
+      info.peak_encode_latency_ms = session.metrics.peak_encode_latency_ms();
+      info.start_time_unix = session.start_time_unix;
+      const auto now_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                              std::chrono::system_clock::now().time_since_epoch()
+      )
+                              .count();
+      info.uptime_seconds = session.start_time_unix > 0 ? std::max<std::int64_t>(0, now_unix - session.start_time_unix) : 0;
+      return info;
+    }
+
     /**
      * @brief Stop the active streaming session and prevent new packets from being queued.
      */
@@ -2439,6 +2515,10 @@ namespace stream {
         run_client_commands(session.undo_cmds, "undo"sv);
       }
 
+      if (!session.history_recorded.exchange(true, std::memory_order_acq_rel)) {
+        session_telemetry::record_completed_session(snapshot(session));
+      }
+
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
@@ -2470,6 +2550,12 @@ namespace stream {
       }
 
       const auto addr = boost::asio::ip::make_address(addr_string);
+      session.client_ip = addr_string;
+      session.start_time_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch()
+      )
+                                  .count();
+      session.app_name = proc::proc.get_last_run_app_name();
       session.input = input::alloc(session.mail, session.input_session_id, session.perm);
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
@@ -2519,6 +2605,11 @@ namespace stream {
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
+      session->session_uuid = uuid_util::uuid_t::generate().string();
+      session->client_uuid = launch_session.unique_id;
+      session->device_name = launch_session.client_name.empty() ? "Moonlight Client" : launch_session.client_name;
+      session->app_name = proc::proc.get_last_run_app_name();
+      session->virtual_display = launch_session.virtual_display || launch_session.always_use_virtual_display;
       session->client_cert = launch_session.client_cert;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
       session->perm = launch_session.perm;
