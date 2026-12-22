@@ -780,18 +780,6 @@ namespace rtsp_stream {
     input::terminate_gamepads(cert);
   }
 
-  std::vector<session_telemetry::live_session_info_t> list_active_sessions() {
-    server.clear(false);
-    return server.list_sessions();
-  }
-
-  bool terminate_session_by_id(std::string_view session_uuid) {
-    if (session_uuid.empty()) {
-      return false;
-    }
-    return server.clear_by_session_uuid(session_uuid);
-  }
-
   /**
    * @brief Terminate active sessions associated with a paired client UUID.
    *
